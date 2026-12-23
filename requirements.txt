@@ -1,6 +1,7 @@
-numpy
-pandas
-scikit-learn==1.7.2  # the saved models in models/ were pickled with this version
-kagglehub            # update.py: Kaggle downloads
-beautifulsoup4       # hltv_import.py: pages saved by hand
-demoparser2          # demos.py: .dem parsing
+# Runtime dependencies. Install with: pip install -r requirements.txt
+numpy>=1.26,<3
+pandas>=2.2,<4
+scikit-learn==1.7.2    # the saved models in models/ were pickled with this version; keep it exact
+kagglehub>=0.3,<2      # update.py: Kaggle downloads
+beautifulsoup4>=4.12,<5  # hltv_import.py: pages saved by hand
+demoparser2>=0.38,<1   # demos.py: .dem parsing

@@ -4,8 +4,6 @@ Run polymarket.py events first; this fetches (and caches) price history only for
 Pinnacle closing prices come from data/odds/model_vs_market.csv (market_eval.py), so this makes no OddsPapi requests.
 Polymarket closing = last price point before the earlier of Kaggle's start (UTC+3 -> UTC) and Polymarket's start time.
 """
-import pickle
-
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
@@ -30,13 +28,13 @@ def series_table():
     v5 = P.load(O.V5)
     X = O.features(v5)
     new = (v5.datetime >= O.CUT).values
-    model = pickle.load(open(P.MODEL, "rb"))["logreg"]
+    model = P.load_model(P.MODEL, "python3 src/prematch.py train")["logreg"]
     v5["p_model"] = np.nan
     v5.loc[new, "p_model"] = P.sym_proba(model, X[new].fillna(0))
     v5["elo"] = P.elo_p(X.elo.values)
     d = v5[new]
     first = d.groupby("match_id").head(1).set_index("match_id")
-    wins, maps = d.groupby("match_id").y.sum(), d.groupby("match_id").y.size()
+    maps = d.groupby("match_id").y.size()
     bo = first.bestOf.where(first.bestOf == first.bestOf, np.where(maps[first.index] == 1, 1, 3)).astype(int)
     return pd.DataFrame({"team1": first.team1, "team2": first.team2, "date": first.datetime, "bo": bo,
                          "model_map1": first.p_model, "elo_map1": first.elo, "y_map1": first.y,

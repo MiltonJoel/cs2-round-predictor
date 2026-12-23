@@ -195,14 +195,14 @@ def show(team_a, team_b, date):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "events":
+    if sys.argv[1:2] == ["events"] and len(sys.argv) == 4:
         d = market_rows(events(sys.argv[2], sys.argv[3]))
         OUT.mkdir(parents=True, exist_ok=True)
         d.to_csv(OUT / "events.csv", index=False)
         print(len(d), "series with a moneyline;", d.map1_token.notna().sum(), "with a map-1 market")
-    elif sys.argv[1] == "find":  # python3 src/polymarket.py find "Team Vitality" "Team Spirit" [2026-10-19T14:00]
+    elif sys.argv[1:2] == ["find"] and len(sys.argv) >= 4:  # python3 src/polymarket.py find "Team Vitality" "Team Spirit" [2026-10-19T14:00]
         show(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else pd.Timestamp.now(tz="UTC"))
-    elif sys.argv[1] == "fetch":
+    elif sys.argv[1:2] == ["fetch"]:
         d = load()
         for i, r in enumerate(d.itertuples()):
             history(r.series_token, r.start)
@@ -210,3 +210,5 @@ if __name__ == "__main__":
                 history(r.map1_token, r.start)
             if i % 100 == 0:
                 print(i, "/", len(d))
+    else:
+        raise SystemExit(__doc__)

@@ -104,7 +104,7 @@ def evaluate():
     # 2) test once: refit through Jun 28 and score the maps nobody tuned on
     trv = tr | va
     Xb, Xr = feats[None, None], feats[cfg["elo_hl"], cfg["h2h_days"]]
-    frozen = pickle.load(open(P.MODEL, "rb"))["logreg"]
+    frozen = P.load_model(P.MODEL, "python3 src/prematch.py train")["logreg"]
     preds = {
         "frozen v1 (trained to 2025-06)": P.sym_proba(frozen, Xb[te].fillna(0)),
         "v1 retrained to 2026-06, no recency": P.sym_proba(fit(Xb[trv], y[trv], when[trv], None), Xb[te].fillna(0)),
@@ -167,25 +167,28 @@ def train(cfg=CHOSEN):
     X = features(d, cfg["elo_hl"], cfg["h2h_days"])
     tr = (d.datetime >= P.BURN_IN_END).values
     model = fit(X[tr], d.y.values[tr], d.datetime[tr], cfg["weight_hl"])
-    pickle.dump({"logreg": model, "best": "logreg", "cfg": cfg, "data_last": d.datetime.max()}, open(MODEL, "wb"))
+    with open(MODEL, "wb") as f:
+        pickle.dump({"logreg": model, "best": "logreg", "cfg": cfg, "data_last": d.datetime.max()}, f)
     print("saved", MODEL, cfg, "coefs:", dict(zip(P.DIFF + P.CTX, model[-1].coef_[0].round(3))))
 
 
 def predict(team_a, team_b, map_name, date, tier=1, best_of=3):
     d, date = P.load(O.V5), pd.Timestamp(date)
-    m = pickle.load(open(MODEL, "rb"))
+    m = P.load_model(MODEL, "python3 src/recency.py train")
     st, _ = P.build(d, until=date, state=RState(m["cfg"]["elo_hl"], m["cfg"]["h2h_days"]))
-    known = {t.lower(): t for t in pd.concat([d.team1, d.team2])}
-    a, b = known[team_a.lower()], known[team_b.lower()]
+    names = pd.concat([d.team1, d.team2])
+    a, b = P.resolve(names, team_a), P.resolve(names, team_b)
     X = pd.DataFrame([st.features(a, b, map_name, date)]).assign(tier=tier, bestOf=best_of)[P.DIFF + P.CTX]
     p = float(P.sym_proba(m["logreg"], X.fillna(0))[0])
     return {team_a: p, team_b: 1 - p}
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "eval":
+    if sys.argv[1:2] == ["eval"]:
         evaluate()
-    elif sys.argv[1] == "train":
+    elif sys.argv[1:2] == ["train"]:
         train()
-    else:
+    elif sys.argv[1:2] == ["predict"] and len(sys.argv) == 6:
         print(predict(*sys.argv[2:6]))
+    else:
+        raise SystemExit(__doc__)

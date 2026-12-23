@@ -22,7 +22,7 @@ The honest summary: the model is well calibrated and clearly beats Elo, but the 
 
 ```
 src/            all code (run each script from the repository root)
-tests/          leakage and symmetry checks
+tests/          pytest suite: leakage, symmetry, series math, simulator rules, parsers
 docs/           results and experiment log, original plan, dataset notes
 results/        saved simulator evaluation runs
 data/           local data, not tracked by git (Kaggle, Liquipedia, demos, odds, prediction log)
@@ -36,30 +36,77 @@ models/         trained models, not tracked by git
 | Demos and simulation | `demos.py`, `import_demos.py`, `round_model.py`, `sim.py` |
 | Markets | `odds.py`, `polymarket.py`, `market_eval.py`, `market_compare.py` |
 
+Scripts with subcommands (`prematch.py`, `oos_eval.py`, `v3.py`, `v4.py`, `recency.py`, `sim.py`, `odds.py`, `polymarket.py`) print their usage when the arguments are missing or wrong.
+
 ## Setup
 
+Requirements: Python 3.10 to 3.13, and `bsdtar` (libarchive) if you use `import_demos.py` on `.rar`/`.zip` archives.
+
 ```
-pip install -r requirements.txt
+git clone https://github.com/MiltonJoel/cs2-round-predictor.git
+cd cs2-round-predictor
+python3 -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -r requirements.txt      # add -r requirements-dev.txt for tests and lint
+mkdir -p data models
 ```
 
-Data goes under `data/`, which git ignores:
-- Kaggle [`ektarr/counter-strike-pro-matches`](https://www.kaggle.com/datasets/ektarr/counter-strike-pro-matches) in `data/raw/` (v1) and `data/kaggle_v5/` (newer models). `python3 src/update.py` downloads it and refreshes Liquipedia results.
-- Liquipedia results, cached in `data/liquipedia/` by `src/liquipedia.py` through the official MediaWiki API.
-- HLTV pages and demos saved by hand in `data/hltv_saved/`. Nothing here scrapes HLTV.
+`scikit-learn` is pinned to 1.7.2 because the models in `models/` are pickles; other versions may refuse to load them or give slightly different numbers. If you upgrade it, retrain every model you use.
+
+### Data
+
+Everything under `data/` and `models/` is local and ignored by git. What each script expects:
+
+| Path | What it is | How to get it |
+|---|---|---|
+| `data/raw/` | Kaggle [`ektarr/counter-strike-pro-matches`](https://www.kaggle.com/datasets/ektarr/counter-strike-pro-matches), the snapshot v1 was trained on | download and unzip it there |
+| `data/kaggle_v5/` | the same dataset, newer version, used by v2 to v4 | `python3 src/update.py` |
+| `data/liquipedia/maps_2026.csv` | Liquipedia map results through the official MediaWiki API (cached in `data/liquipedia/cache/`) | `python3 src/liquipedia.py`, then `src/update.py` keeps it fresh |
+| `data/liquipedia/transfers.csv` | player transfers, for v4 | `python3 src/rosters.py` |
+| `data/hltv_saved/` | HLTV pages and demos you saved by hand. Nothing here scrapes HLTV | your browser, then `src/import_demos.py` |
+| `data/demos/` | parsed demos (`rounds.csv`, `players.csv`) | `python3 src/demos.py` |
+| `data/odds/`, `data/polymarket/` | Pinnacle (OddsPapi) and Polymarket prices | `src/odds.py`, `src/polymarket.py` |
+| `data/predictions.csv` | append-only log of v2 predictions | written by `oos_eval.py predict` |
+
+### Configuration
+
+| Setting | Used by | How |
+|---|---|---|
+| Kaggle credentials | `update.py` | only if Kaggle asks for a login: `KAGGLE_USERNAME` and `KAGGLE_KEY` environment variables, or `~/.kaggle/kaggle.json` (kagglehub's own lookup) |
+| OddsPapi key | `odds.py` | `ODDSPAPI_KEY` environment variable, or the file `.oddspapi_key` in the repository root (ignored by git). Free plan: 250 requests a month, every response is cached |
+| Other data folder | `sim.py` | `--data-dir DIR` reads `DIR/demos/`, `DIR/kaggle_v5/`, `DIR/liquipedia/` and `DIR/models/` instead of the defaults |
+
+Liquipedia and Polymarket need no key. `liquipedia.py` follows the Liquipedia API terms (descriptive User-Agent, at least 2 s between requests).
 
 ## Usage
 
+Train v1 once, then predict:
+
 ```
-python3 src/prematch.py train                                                  # train v1 -> models/prematch.pkl (~2 min)
+python3 src/prematch.py train                                                  # v1 -> models/prematch.pkl (~2 min)
 python3 src/prematch.py predict "Team Vitality" "Team Spirit" Mirage 2026-10-07
 python3 src/prematch.py predict "Team Vitality" "Team Spirit" Mirage 2026-10-07 --polymarket   # also show the market price
+python3 src/oos_eval.py v2                                                      # v2 -> models/prematch_v2.pkl
+python3 src/v3.py train && python3 src/v4.py train                              # v3 and v4 models
 python3 src/v4.py predict "Team Vitality" "Team Spirit" 2026-10-07 Mirage      # v4: expected rosters from transfers
+python3 src/sim.py eval                                                         # fit the simulator -> models/sim.pkl
 python3 src/sim.py "Team Vitality" "Team Spirit" Mirage 2026-10-07 --ct A      # scorelines, pistols, per-round odds
 python3 src/import_demos.py --downloads ~/Downloads                            # import newly downloaded demos
-python3 tests/test_prematch.py                                                 # leakage + symmetry checks
 ```
 
-Add `--update` to an `oos_eval.py`, `v3.py` or `v4.py` command to download fresh Kaggle and Liquipedia data first. Every prediction is appended to `data/predictions.csv` before the match is played, so the forward track record can't be edited after the fact.
+Team names must be written as they appear in the data (case does not matter). An unknown name stops with the closest matches, for example `Did you mean: 'Team Vitality'?`. Predicting with a model that hasn't been trained yet stops with the command that trains it.
+
+Add `--update` to an `oos_eval.py`, `v3.py` or `v4.py` command to download fresh Kaggle and Liquipedia data first. Every v2 prediction is appended to `data/predictions.csv` before the match is played, so the forward track record can't be edited after the fact.
+
+## Tests and lint
+
+```
+pip install -r requirements-dev.txt
+pytest                  # tests on synthetic data: a few seconds, no data, models or network needed
+ruff check src tests    # syntax errors, undefined names, unused imports
+```
+
+`tests/test_prematch_data.py` repeats the leakage and symmetry checks on the real Kaggle data and is skipped when `data/raw/` is missing. GitHub Actions runs lint and tests on every push to `main` and every pull request (`.github/workflows/ci.yml`).
 
 ## Which model to use
 

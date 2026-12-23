@@ -1,25 +1,117 @@
-"""python3 tests/test_prematch.py — leakage + symmetry checks on a small sample."""
-import sys
-from pathlib import Path
+"""Pre-match model (src/prematch.py) on synthetic data: no look-ahead, symmetry, data loading, prediction."""
+import pickle
 
 import numpy as np
 import pandas as pd
+import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-import prematch as P  # noqa: E402
+import prematch as P
+from conftest import synthetic_maps
 
-d = P.load().head(2000)
-_, full = P.build(d)
-_, part = P.build(d.head(1000))
-# Features of a map must not change when later maps are removed (no look-ahead).
-pd.testing.assert_frame_equal(full.head(1000), part)
-# Maps within one match share the pre-match state: Elo diff must not move inside a match for the same pairing.
-g = full.assign(m=d.match_id, a=d.team1).groupby(["m", "a"]).elo.nunique()
-assert (g == 1).all()
-X = full.assign(tier=d.tier, bestOf=d.bestOf)[P.DIFF + P.CTX]
-Xs, ys = P.symmetrize(X, d.y.values)
-m = P.LogisticRegression(max_iter=1000).fit(Xs.fillna(0), ys)
-p = P.sym_proba(m, X.fillna(0))
-flip = X.copy(); flip[P.DIFF] = -flip[P.DIFF]
-assert np.allclose(p + P.sym_proba(m, flip.fillna(0)), 1)
-print("ok")
+
+def test_no_lookahead(maps):
+    _, full = P.build(maps)
+    half = maps[maps.match_id < maps.match_id.iloc[len(maps) // 2]]
+    _, part = P.build(half)
+    pd.testing.assert_frame_equal(full.loc[part.index], part)
+
+
+def test_maps_of_one_match_share_prematch_state(maps):
+    _, F = P.build(maps)
+    assert (F.assign(m=maps.match_id).groupby("m").elo.nunique() == 1).all()
+    assert F.elo.iloc[0] == 0  # nobody has played yet
+
+
+def test_features_follow_the_rows_they_belong_to(maps):
+    """Regression: build() used to label features by position, so a frame not sorted by match got shifted rows."""
+    _, F = P.build(maps)
+    rank = dict(zip(maps.match_id.unique(), np.random.default_rng(1).permutation(maps.match_id.nunique())))
+    shuffled = maps.assign(r=maps.match_id.map(rank)).sort_values(["r", "game_id"]).drop(columns="r")
+    assert not shuffled.index.equals(maps.index)
+    _, G = P.build(shuffled)
+    assert list(G.index) == list(shuffled.index)
+    pd.testing.assert_frame_equal(G.sort_index(), F.sort_index())
+
+
+def test_until_stops_before_the_date(maps):
+    cut = maps.datetime.iloc[len(maps) // 2]
+    st, F = P.build(maps, until=cut)
+    assert len(F) == (maps.datetime < cut).sum()
+    assert sum(st.n.values()) == 2 * len(F)
+
+
+def test_player_stats_stay_in_their_slot():
+    """Regression: a missing id in slot 2 shifted slot 3's stats onto the player in slot 2's place."""
+    d = synthetic_maps(n_matches=1).head(1).copy()
+    d.loc[0, "team1_player2_id"] = np.nan
+    r = next(d.itertuples())
+    st = P.State()
+    st.update(r, *P.lineups(r))
+    p3 = d.loc[0, "team1_player3_id"]
+    assert list(st.player[p3][0]) == [d.loc[0, f"team1_player3_{x}"] for x in P.STATS]
+    assert f"{d.loc[0, 'team1']}-p2" not in st.player and len(st.player) == 9
+
+
+def test_elo_is_zero_sum(maps):
+    st, _ = P.build(maps)
+    assert np.isclose(sum(st.elo.values()), 1500 * len(st.elo))
+
+
+def test_symmetric_probabilities(maps):
+    _, F = P.build(maps)
+    X = F.assign(tier=maps.tier, bestOf=maps.bestOf)[P.DIFF + P.CTX]
+    Xs, ys = P.symmetrize(X, maps.y.values)
+    m = P.LogisticRegression(max_iter=1000).fit(Xs.fillna(0), ys)
+    p = P.sym_proba(m, X.fillna(0))
+    flip = X.copy()
+    flip[P.DIFF] = -flip[P.DIFF]
+    assert np.allclose(p + P.sym_proba(m, flip.fillna(0)), 1)
+
+
+def write_kaggle(raw, rows):
+    raw.mkdir(parents=True)
+    d = pd.DataFrame(rows)
+    d.to_csv(raw / "cs2_all_tiers_games.csv", index=False)
+    for t in (1, 2, 3):  # every map row is tier 1; tiers 2 and 3 only list the series total
+        d.loc[d.is_total | (t == 1), ["game_id", "is_total"]].to_csv(raw / f"cs2_tier{t}_games.csv", index=False)
+
+
+def test_load_takes_map_winner_from_score(tmp_path):
+    base = {"match_id": 1, "datetime": "2025-01-01 10:00", "team1": "A", "team2": "B", "team1_win": 1}
+    rows = [
+        {**base, "game_id": 1, "is_total": False, "map_name": "Mirage", "score1_game": 7, "score2_game": 13},
+        {**base, "game_id": 2, "is_total": False, "map_name": "Nuke", "score1_game": 13, "score2_game": 9},
+        {**base, "game_id": 3, "is_total": False, "map_name": "Ancient", "score1_game": 10, "score2_game": 8},  # unfinished
+        {**base, "game_id": 4, "is_total": True, "map_name": None, "score1_game": 2, "score2_game": 1},
+    ]
+    write_kaggle(tmp_path / "raw", rows)
+    d = P.load(tmp_path / "raw")
+    assert list(d.game_id) == [1, 2]
+    assert list(d.y) == [0, 1]  # team1_win (series winner) is ignored
+    assert list(d.tier) == [1, 1]
+
+
+def test_resolve_team_names():
+    names = pd.Series(["Team Vitality", "Team Spirit"])
+    assert P.resolve(names, "team vitality") == "Team Vitality"
+    with pytest.raises(SystemExit, match="Team Vitality"):
+        P.resolve(names, "Team Vitalty")
+
+
+def test_predict_with_a_baseline_as_best_model(maps, tmp_path, monkeypatch):
+    """Regression: predict() crashed with KeyError when the saved 'best' model was an Elo baseline."""
+    monkeypatch.setattr(P, "load", lambda: maps)
+    monkeypatch.setattr(P, "MODEL", tmp_path / "prematch.pkl")
+    with open(P.MODEL, "wb") as f:
+        pickle.dump({"best": "elo only"}, f)
+    out = P.predict("alpha", "Bravo", "Mirage", "2030-01-01")
+    st, _ = P.build(maps)
+    assert np.isclose(out["alpha"], P.elo_p(st.elo["Alpha"] - st.elo["Bravo"]))
+    assert np.isclose(out["alpha"] + out["Bravo"], 1)
+
+
+def test_predict_without_a_trained_model(maps, tmp_path, monkeypatch):
+    monkeypatch.setattr(P, "load", lambda: maps)
+    monkeypatch.setattr(P, "MODEL", tmp_path / "missing.pkl")
+    with pytest.raises(SystemExit, match="prematch.py train"):
+        P.predict("Alpha", "Bravo", "Mirage", "2030-01-01")
