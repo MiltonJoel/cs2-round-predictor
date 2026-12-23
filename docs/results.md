@@ -17,7 +17,7 @@ Only per-map rows are used (`is_total == False`, map and score present, winning 
 ```
 python3 src/prematch.py train                                              # ~2 min on a laptop; writes models/prematch.pkl
 python3 src/prematch.py predict "Team Vitality" "Team Spirit" Mirage 2026-07-01
-python3 tests/test_prematch.py                                               # leakage + symmetry checks
+pytest                                                                       # tests (see README)
 ```
 
 `predict(team_a, team_b, map, date)` replays every map before `date`, uses each team's last known lineup, and returns `{team_a: p, team_b: 1-p}`.

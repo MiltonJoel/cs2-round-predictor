@@ -98,8 +98,10 @@ def build4(d, moves, ids, simulate=()):
     st, out, sims = State4(moves, ids), {p: [] for p in POLICIES}, {}
     simulate = set(simulate)
     recent_maps = []
-    for mid, g in d.groupby(["datetime", "match_id"], sort=True):
+    idx = []
+    for mid, g in d.groupby(["datetime", "match_id"], sort=True, dropna=False):
         rs = list(g.itertuples())
+        idx += list(g.index)
         st.advance(rs[0].datetime)
         a, b = rs[0].team1_id, rs[0].team2_id
         last = {a: st.lineup.get(a, []), b: st.lineup.get(b, [])}
@@ -124,8 +126,7 @@ def build4(d, moves, ids, simulate=()):
         for r in rs:
             st.update3(r, *P.lineups(r))
             recent_maps.append(r.map_name)
-    idx = d.index[:len(out["actual"])]
-    return st, {p: pd.DataFrame(v, index=idx) for p, v in out.items()}, sims
+    return st, {p: P.aligned(v, idx, d) for p, v in out.items()}, sims
 
 
 def evaluate(kaggle_only=False):
@@ -178,7 +179,6 @@ def evaluate(kaggle_only=False):
             continue
         row = {"match_id": r.match_id, "y_map1": r.y_map1, "y_series": r.y_series, "mkt_map1": r.mkt_map1,
                "mkt_series": r.mkt_series}
-        tier = hist.tier[i] if hist.tier[i] == hist.tier[i] else 2
         for name in ("base | last", "base | expected", "base+player elo+changes | expected"):
             m, diff, ctx = models[name]
             p1 = preds[name][hist.index.get_loc(i)]
@@ -186,7 +186,7 @@ def evaluate(kaggle_only=False):
             row[name + " | series"] = v3._series_from_p(p1, int(r.bo))
         rows.append(row)
     s = pd.DataFrame(rows)
-    print(f"\n== vs Pinnacle closing ==")
+    print("\n== vs Pinnacle closing ==")
     for level in ("map1", "series"):
         t = s.dropna(subset=["mkt_" + level])
         yy = t["y_" + level].values
@@ -204,9 +204,9 @@ def predict(team_a, team_b, date, map_name=None, players=None, bo=3, players_b=N
     ids = player_ids(hist)
     st, _, _ = build4(hist[hist.datetime < date], moves, ids)
     st.advance(date + pd.Timedelta(days=1))
-    m = pickle.load(open(V4, "rb"))
-    known = {t.lower(): t for t in pd.concat([hist.team1, hist.team2])}
-    a, b = known[team_a.lower()], known[team_b.lower()]
+    m = P.load_model(V4, "python3 src/v4.py train")
+    names = pd.concat([hist.team1, hist.team2])
+    a, b = P.resolve(names, team_a), P.resolve(names, team_b)
     try:
         import lineup
         ann = lineup.announced(team_a, team_b, date)
@@ -251,7 +251,8 @@ def train():
     X, y = v3.matrix(hist, F["expected"]), hist.y.values
     tr = (hist.datetime >= P.BURN_IN_END).values
     diff, ctx = P.DIFF + ["pelo", "pmap"] + CHG, P.CTX
-    pickle.dump({"logreg": v3.fit(X[tr], y[tr], diff, ctx), "diff": diff, "ctx": ctx}, open(V4, "wb"))
+    with open(V4, "wb") as f:
+        pickle.dump({"logreg": v3.fit(X[tr], y[tr], diff, ctx), "diff": diff, "ctx": ctx}, f)
     print("saved", V4)
 
 
@@ -281,12 +282,14 @@ if __name__ == "__main__":
         i = args.index("--bo")
         bo = int(args[i + 1])
         del args[i:i + 2]
-    if args[0] == "eval":
+    if args[:1] == ["eval"]:
         evaluate(kaggle_only="--kaggle-only" in args)
-    elif args[0] == "train":
+    elif args[:1] == ["train"]:
         train()
-    else:
+    elif args[:1] == ["predict"] and len(args) in (4, 5):
         print(predict(*args[1:5], players=players, bo=bo, players_b=players_b))
         if pm_flag:
             import polymarket
             polymarket.show(args[1], args[2], args[3])
+    else:
+        raise SystemExit(__doc__)

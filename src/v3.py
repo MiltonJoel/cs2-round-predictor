@@ -91,8 +91,13 @@ def pool_at(hist_maps):
 def veto_series(pmap, bo, first=0):
     """Greedy veto: each team bans its worst remaining map, picks its best. pmap: {map: P(A wins)}.
     Returns (P(A wins series), maps in play order). Team A starts the veto (first=0)."""
+    orders = {1: "bbbbbb", 3: "bbppbb", 5: "bbpppp"}
+    if bo not in orders:
+        raise ValueError(f"veto simulation supports Bo1, Bo3 and Bo5, not Bo{bo}")
+    if len(pmap) < bo:
+        raise ValueError(f"need at least {bo} maps in the pool for a Bo{bo}, got {len(pmap)}")
     left = dict(pmap)
-    order = {1: "bbbbbb", 3: "bbppbb", 5: "bbpppp"}[bo]
+    order = orders[bo]
     played = []
     for i, step in enumerate(order):
         a_turn = (i % 2 == 0) == (first == 0)
@@ -118,10 +123,10 @@ def veto_series(pmap, bo, first=0):
 
 def build3(d, until=None, simulate=()):
     """Like prematch.build, with v3 features. For match_ids in `simulate`, also returns per-pool-map feature rows."""
-    st, rows, sims = State3(), [], {}
+    st, rows, idx, sims = State3(), [], [], {}
     simulate = set(simulate)
     recent_maps = deque(maxlen=600)
-    for mid, g in d.groupby(["datetime", "match_id"], sort=True):
+    for mid, g in d.groupby(["datetime", "match_id"], sort=True, dropna=False):
         if until is not None and g.datetime.iloc[0] >= until:
             break
         rs = list(g.itertuples())
@@ -129,6 +134,7 @@ def build3(d, until=None, simulate=()):
             la, lb = P.lineups(r)
             bo = int(r.bestOf) if r.bestOf == r.bestOf else len(rs)
             rows.append(st.features3(r.team1_id, r.team2_id, r.map_name, r.datetime, la, lb, k, bo))
+        idx += list(g.index)
         if mid[1] in simulate:
             r = rs[0]
             la, lb = P.lineups(r)
@@ -138,7 +144,7 @@ def build3(d, until=None, simulate=()):
         for r in rs:
             st.update3(r, *P.lineups(r))
             recent_maps.append(r.map_name)
-    return st, pd.DataFrame(rows, index=d.index[:len(rows)]), sims
+    return st, P.aligned(rows, idx, d), sims
 
 
 def cols(group_names):
@@ -255,16 +261,17 @@ def train():
     X, y = matrix(hist, F), hist.y.values
     tr = (hist.datetime >= P.BURN_IN_END).values
     diff, ctx = cols(list(GROUPS))
-    pickle.dump({"logreg": fit(X[tr], y[tr], diff, ctx), "diff": diff, "ctx": ctx}, open(V3, "wb"))
+    with open(V3, "wb") as f:
+        pickle.dump({"logreg": fit(X[tr], y[tr], diff, ctx), "diff": diff, "ctx": ctx}, f)
     print("saved", V3)
 
 
 def predict(team_a, team_b, date, map_name=None, bo=3):
     hist, date = O.v2_history(), pd.Timestamp(date)
     st, _, _ = build3(hist, until=date)
-    m = pickle.load(open(V3, "rb"))
-    known = {t.lower(): t for t in pd.concat([hist.team1, hist.team2])}
-    a, b = known[team_a.lower()], known[team_b.lower()]
+    m = P.load_model(V3, "python3 src/v3.py train")
+    names = pd.concat([hist.team1, hist.team2])
+    a, b = P.resolve(names, team_a), P.resolve(names, team_b)
     pool = pool_at(hist[hist.datetime < date].map_name.tail(600))
     def p(mp, k):
         f = pd.DataFrame([st.features3(a, b, mp, date, map_no=k, bo=bo)]).assign(tier=1, bestOf=bo)
@@ -291,12 +298,14 @@ if __name__ == "__main__":
         i = args.index("--bo")
         bo = int(args[i + 1])
         del args[i:i + 2]
-    if args[0] == "eval":
+    if args[:1] == ["eval"]:
         evaluate(kaggle_only="--kaggle-only" in args)
-    elif args[0] == "train":
+    elif args[:1] == ["train"]:
         train()
-    else:
+    elif args[:1] == ["predict"] and len(args) in (4, 5):
         print(predict(*args[1:5], bo=bo))
         if pm_flag:
             import polymarket
             polymarket.show(args[1], args[2], args[3])
+    else:
+        raise SystemExit(__doc__)

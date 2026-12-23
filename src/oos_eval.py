@@ -26,7 +26,7 @@ def key(name):
 
 
 def frozen_scores(d, X):
-    m = pickle.load(open(P.MODEL, "rb"))
+    m = P.load_model(P.MODEL, "python3 src/prematch.py train")
     return {"coin flip": np.full(len(X), 0.5), "elo only": P.elo_p(X.elo.values),
             "frozen logreg": P.sym_proba(m["logreg"], X.fillna(0))}
 
@@ -187,17 +187,18 @@ def v2():
     tr = (hist.datetime >= P.BURN_IN_END).values
     Xs, ys = P.symmetrize(X[tr], hist.y.values[tr])
     logreg = P.make_pipeline(P.StandardScaler(), P.LogisticRegression(max_iter=1000)).fit(Xs.fillna(0), ys)
-    pickle.dump({"logreg": logreg, "best": "logreg", "history": "kaggle_v5+liquipedia"}, open(V2, "wb"))
+    with open(V2, "wb") as f:
+        pickle.dump({"logreg": logreg, "best": "logreg", "history": "kaggle_v5+liquipedia"}, f)
     print("saved", V2, "coefs:", dict(zip(P.DIFF + P.CTX, logreg[-1].coef_[0].round(3))))
 
 
 def predict_v2(team_a, team_b, map_name, date, tier=1, best_of=3):
     hist, date = v2_history(), pd.Timestamp(date)
     st, _ = P.build(hist, until=date)
-    known = {t.lower(): t for t in pd.concat([hist.team1, hist.team2])}
-    a, b = known[team_a.lower()], known[team_b.lower()]
+    names = pd.concat([hist.team1, hist.team2])
+    a, b = P.resolve(names, team_a), P.resolve(names, team_b)
     X = pd.DataFrame([st.features(a, b, map_name, date)]).assign(tier=tier, bestOf=best_of)[P.DIFF + P.CTX]
-    p = P.sym_proba(pickle.load(open(V2, "rb"))["logreg"], X.fillna(0))[0]
+    p = P.sym_proba(P.load_model(V2, "python3 src/oos_eval.py v2")["logreg"], X.fillna(0))[0]
     # Append-only forward log: written before the match, scored later against the real result.
     log = ROOT / "data/predictions.csv"
     row = pd.DataFrame([{"logged_at": pd.Timestamp.now().isoformat(timespec="seconds"), "match_date": date.date(),
@@ -217,10 +218,12 @@ if __name__ == "__main__":
         update.run()
     if sys.argv[1:2] == ["v2"]:
         v2()
-    elif sys.argv[1:2] == ["predict"]:
+    elif sys.argv[1:2] == ["predict"] and len(sys.argv) == 6:
         print(predict_v2(*sys.argv[2:6]))
         if pm_flag:
             import polymarket
             polymarket.show(sys.argv[2], sys.argv[3], sys.argv[5])
-    else:
+    elif sys.argv[1:] == []:
         main()
+    else:
+        raise SystemExit(__doc__)

@@ -3,8 +3,6 @@
 Pinnacle closing = last price before the scheduled start, vig removed proportionally.
 Kaggle datetimes are UTC+3 (checked against Pinnacle/OddsPapi start times: median offset 0 h after shifting).
 """
-import pickle
-
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
@@ -32,12 +30,11 @@ def main():
     v5 = P.load(O.V5)
     X = O.features(v5)
     new = (v5.datetime >= O.CUT).values
-    model = pickle.load(open(P.MODEL, "rb"))["logreg"]
+    model = P.load_model(P.MODEL, "python3 src/prematch.py train")["logreg"]
     v5["p_model"] = np.nan
     v5.loc[new, "p_model"] = P.sym_proba(model, X[new].fillna(0))
     v5["elo"] = P.elo_p(X.elo.values)
     first = v5[new].groupby("match_id").head(1).set_index("match_id")  # map 1 of each series
-    wins = v5[new].groupby("match_id").y.sum()
     maps = v5[new].groupby("match_id").y.size()
 
     fx = pd.read_csv(ROOT / "data/odds/fixtures_jul_oct.csv").set_index("fixtureId")

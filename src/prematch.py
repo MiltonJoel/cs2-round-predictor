@@ -99,11 +99,10 @@ class State:
             self.n[t] += 1
             self.n_map[(t, m)] += 1
             self.last[t] = r.datetime
-        for team, lineup in (("team1", la), ("team2", lb)):
-            for i, p in enumerate(lineup, 1):
-                s = [getattr(r, f"{team}_player{i}_{x}") for x in STATS]
-                if not any(pd.isna(s)):
-                    self.player[p].append(s)
+        for team in ("team1", "team2"):
+            # Read stats by roster slot: a missing id in slot 2 must not shift slot 3's stats onto player 2.
+            for p, s in slot_stats(r, team):
+                self.player[p].append(s)
         if la:
             self.lineup[a] = la
         if lb:
@@ -115,19 +114,51 @@ def lineups(r):
     return get("team1"), get("team2")
 
 
+def slot_stats(r, team):
+    """[(player id, [kills, deaths, adr, kast])] for the slots of `team` that have an id and complete stats."""
+    out = []
+    for i in range(1, 6):
+        p = getattr(r, f"{team}_player{i}_id", None)
+        if p is None or pd.isna(p):
+            continue
+        s = [getattr(r, f"{team}_player{i}_{x}", np.nan) for x in STATS]
+        if not any(pd.isna(s)):
+            out.append((p, s))
+    return out
+
+
+def resolve(names, team):
+    """Exact team name used in the data for `team` (case-insensitive), or a clear error with close matches."""
+    known = {str(t).lower(): t for t in pd.Series(list(names)).dropna()}
+    if team.lower() in known:
+        return known[team.lower()]
+    import difflib
+    close = difflib.get_close_matches(team.lower(), list(known), n=5, cutoff=0.6)
+    hint = f" Did you mean: {', '.join(repr(known[c]) for c in close)}?" if close else ""
+    raise SystemExit(f"Unknown team {team!r}: no map in the data has this exact name.{hint}")
+
+
 def build(d, until=None, state=None):
     """Replay maps in time order. Features for every map in a match use only state from before that match."""
-    st, rows = state or State(), []
-    for _, g in d.groupby(["datetime", "match_id"], sort=True):
+    st, rows, idx = state or State(), [], []
+    for _, g in d.groupby(["datetime", "match_id"], sort=True, dropna=False):
         if until is not None and g.datetime.iloc[0] >= until:
             break
         rs = list(g.itertuples())
         for r in rs:
             la, lb = lineups(r)
             rows.append(st.features(r.team1_id, r.team2_id, r.map_name, r.datetime, la, lb))
+        idx += list(g.index)
         for r in rs:
             st.update(r, *lineups(r))
-    return st, pd.DataFrame(rows, index=d.index[:len(rows)])
+    return st, aligned(rows, idx, d)
+
+
+def aligned(rows, idx, d):
+    """Feature rows labelled with the index of the map they belong to, in the order of `d` (callers mix
+    label-based and positional masks, so the order must match `d` even if `d` was not sorted by match)."""
+    F = pd.DataFrame(rows, index=pd.Index(idx, name=d.index.name))
+    return F.reindex(d.index[d.index.isin(idx)])
 
 
 DIFF = ["elo", "map_elo", "form", "rdiff", "kd", "adr", "kast", "rest", "exp", "map_exp", "stable", "h2h"]
@@ -210,7 +241,8 @@ def train():
           round(y[te].mean(), 3))
 
     MODEL.parent.mkdir(exist_ok=True)
-    pickle.dump({"logreg": logreg, "gbm": gbm, "cal": cal, "best": best}, open(MODEL, "wb"))
+    with open(MODEL, "wb") as f:
+        pickle.dump({"logreg": logreg, "gbm": gbm, "cal": cal, "best": best}, f)
     return res
 
 
@@ -218,28 +250,42 @@ def predict(team_a, team_b, map_name, date):
     """P(team_a wins map_name), using every map played before `date` and the teams' last known lineups."""
     d, date = load(), pd.Timestamp(date)
     st, _ = build(d, until=date)
-    known = {t.lower(): t for t in pd.concat([d.team1, d.team2])}
-    a, b = known[team_a.lower()], known[team_b.lower()]
-    m = pickle.load(open(MODEL, "rb"))
+    names = pd.concat([d.team1, d.team2])
+    a, b = resolve(names, team_a), resolve(names, team_b)
+    m = load_model(MODEL, "python3 src/prematch.py train")
     row = d[(d.team1_id == a) | (d.team2_id == a)].tail(1)
     X = pd.DataFrame([st.features(a, b, map_name, date)]).assign(tier=row.tier.values[0] if len(row) else 1,
                                                                 bestOf=3)[DIFF + CTX]
     name = m["best"].replace(" +platt", "")
-    model = m[name]
-    p = sym_proba(model, X.fillna(0) if name == "logreg" else X)
+    if name == "elo only":  # a baseline can win the test table on a small data refresh; it has no fitted model
+        p = elo_p(X.elo.values)
+    elif name == "elo+map elo":
+        p = elo_p(X.elo.values + X.map_elo.values)
+    else:
+        p = sym_proba(m[name], X.fillna(0) if name == "logreg" else X)
     if m["best"].endswith("+platt"):
         p = calibrate(m["cal"][name], p)
     return {team_a: float(p[0]), team_b: float(1 - p[0])}
+
+
+def load_model(path, how):
+    """Unpickle a trained model, or stop with the command that creates it."""
+    if not Path(path).exists():
+        raise SystemExit(f"{path} not found. Train it first: {how}")
+    with open(path, "rb") as f:
+        return pickle.load(f)
 
 
 if __name__ == "__main__":
     pm_flag = "--polymarket" in sys.argv  # also print the Polymarket price for this exact match
     if pm_flag:
         sys.argv.remove("--polymarket")
-    if sys.argv[1] == "train":
+    if sys.argv[1:2] == ["train"]:
         train()
-    else:
+    elif sys.argv[1:2] == ["predict"] and len(sys.argv) == 6:
         print(predict(*sys.argv[2:6]))
         if pm_flag:
             import polymarket
             polymarket.show(sys.argv[2], sys.argv[3], sys.argv[5])
+    else:
+        raise SystemExit(__doc__)

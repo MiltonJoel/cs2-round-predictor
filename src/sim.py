@@ -9,7 +9,7 @@
     python3 src/sim.py eval                                   # held-out series: calibration, scorelines, vs v1
     python3 src/sim.py "Team Vitality" "Team Spirit" Mirage 2026-10-07 [--ct A|B] [--n 10000]
 """
-import argparse, pickle, re, sys
+import argparse, pickle, re
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +34,7 @@ def prematch_strength(rounds):
     """{(file): logit P(first CT team wins map)} for demo maps found in the history; maps not found -> 0."""
     hist = O.v2_history()
     X = O.features(hist)
-    p = P.sym_proba(pickle.load(open(P.MODEL, "rb"))["logreg"], X.fillna(0))
+    p = P.sym_proba(P.load_model(P.MODEL, "python3 src/prematch.py train")["logreg"], X.fillna(0))
     idx = {}
     for i, (a, b, m, s1, s2) in enumerate(zip(hist.team1, hist.team2, hist.map_name, hist.score1_game,
                                                hist.score2_game)):
@@ -153,6 +153,15 @@ def next_res(model, side, res, eq, won, losses):
     return np.clip(base + bonus, 0, 16000 + 6000)
 
 
+def ot_a_ct(rnd, a_ct_first):
+    """Is team A on CT in overtime round `rnd` (25+)? MR3 overtime: nobody switches when an overtime starts, so OT1
+    opens on the second-half sides, then sides switch after every 3 rounds within an overtime only.
+    Blocks of 3 (0 = rounds 25-27): A is on its second-half side in blocks 0, 3, 4, 7, 8, ... and on its
+    starting side in blocks 1, 2, 5, 6, ..."""
+    block = (rnd - 25) // 3
+    return a_ct_first == (((block + 1) // 2) % 2 == 1)
+
+
 def simulate(model, m, str_a, a_ct_first=True, n=10000, seed=0):
     """Team A vs B on map m. str_a = logit pre-match P(A wins map). Returns summary dict.
     Each simulated map draws its own strength (str_a + sigma*z): real teams' form varies map to map, and without
@@ -174,7 +183,7 @@ def simulate(model, m, str_a, a_ct_first=True, n=10000, seed=0):
                 loss = {"a": np.ones(n), "b": np.ones(n)}
         else:
             k = (rnd - 25) % 6
-            a_ct = (a_ct_first == ((rnd - 25) // 3 % 2 == 1))  # OT: start on 2nd-half sides, switch after 3
+            a_ct = ot_a_ct(rnd, a_ct_first)
             if k in (0, 3):
                 res = {"a": np.full(n, 12500.0), "b": np.full(n, 12500.0)}
         pistol = int(rnd in (1, 13))
@@ -272,21 +281,21 @@ def evaluate(n=3000, out=None, folds=5, max_maps=None):
     cal.to_csv(out / "calibration.csv")
     sc.to_csv(out / "scorelines.csv")
     final_model = fit(r)
-    pickle.dump(final_model, open(out / "sim.pkl", "wb"))
-    if Path(SIM).parent.exists():
-        pickle.dump(final_model, open(SIM, "wb"))
+    for path in [out / "sim.pkl"] + ([SIM] if Path(SIM).parent.exists() else []):
+        with open(path, "wb") as f:
+            pickle.dump(final_model, f)
     print("wrote", out)
 
 
 def cli(team_a, team_b, m, date, ct="A", n=10000):
     """Pre-match strength from the frozen v1 model at `date`, then simulate (A starts CT unless --ct B)."""
-    model = pickle.load(open(SIM, "rb"))
+    model = P.load_model(SIM, "python3 src/sim.py eval")
     hist, date = O.v2_history(), pd.Timestamp(date)
     st, _ = P.build(hist, until=date)
-    known = {t.lower(): t for t in pd.concat([hist.team1, hist.team2])}
-    a, b = known[team_a.lower()], known[team_b.lower()]
+    names = pd.concat([hist.team1, hist.team2])
+    a, b = P.resolve(names, team_a), P.resolve(names, team_b)
     X = pd.DataFrame([st.features(a, b, m, date)]).assign(tier=1, bestOf=3)[P.DIFF + P.CTX]
-    q = float(P.sym_proba(pickle.load(open(P.MODEL, "rb"))["logreg"], X.fillna(0))[0])
+    q = float(P.sym_proba(P.load_model(P.MODEL, "python3 src/prematch.py train")["logreg"], X.fillna(0))[0])
     out = simulate(model, m, np.log(q / (1 - q)), ct.upper() == "A", n=n)
     out.pop("loser_rounds")
     return {"pre-match v1": round(q, 3), **out}
@@ -317,5 +326,7 @@ if __name__ == "__main__":
         use_data_dir(a.data_dir)
     if a.cmd[0] == "eval":
         evaluate(n=a.sims, out=a.out, folds=a.folds, max_maps=a.max_series)
+    elif len(a.cmd) == 4:
+        print(cli(*a.cmd, ct=a.ct, n=a.sims))
     else:
-        print(cli(*a.cmd[:4], ct=a.ct, n=a.sims))
+        ap.error('expected "eval" or four arguments: "Team A" "Team B" MAP DATE')

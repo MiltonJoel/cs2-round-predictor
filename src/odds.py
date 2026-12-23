@@ -1,10 +1,11 @@
 """Pinnacle CS2 odds from OddsPapi (free plan: 250 requests/month, 5 s cooldown on historical-odds).
 
-Key lives in .oddspapi_key (gitignored). Every response is cached in data/odds/cache/, so reruns are free.
+Key: ODDSPAPI_KEY environment variable, or the file .oddspapi_key (gitignored). Every response is cached in data/odds/cache/, so reruns are free.
     python3 src/odds.py fixtures 2026-07-01 2026-10-03   # list CS2 fixtures (1 request per window)
     python3 src/odds.py fetch 200                        # historical odds for up to N matched fixtures
+    python3 src/odds.py books bet365,1xbet               # the same fixtures at up to 3 other bookmakers
 """
-import gzip, hashlib, json, sys, time, urllib.error, urllib.parse, urllib.request
+import gzip, hashlib, json, os, sys, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,7 +23,10 @@ def get(endpoint, **params):
     if f.exists():
         return json.loads(f.read_text())
     time.sleep(max(0, 5.5 - (time.time() - _last[0])))
-    key = (ROOT / ".oddspapi_key").read_text().strip()
+    kf = ROOT / ".oddspapi_key"
+    key = os.environ.get("ODDSPAPI_KEY") or (kf.read_text().strip() if kf.exists() else None)
+    if not key:
+        raise SystemExit("OddsPapi key missing: set ODDSPAPI_KEY or put the key in .oddspapi_key (gitignored)")
     url = API + endpoint + "?" + urllib.parse.urlencode({**params, "apiKey": key})
     req = urllib.request.Request(url, headers={"Accept-Encoding": "gzip", "User-Agent": "CounterPredictor/0.1 (research)"})
     try:
@@ -67,15 +71,31 @@ def closing(hist, market, before, book="pinnacle"):
     return i1 / (i1 + i2)
 
 
+def matched_ids():
+    """OddsPapi fixture ids already matched to Kaggle series (data/odds/matched_*.csv)."""
+    import pandas as pd
+    files = [ROOT / "data/odds/matched_fixtures.csv", ROOT / "data/odds/matched_extra_ok.csv"]
+    files = [f for f in files if f.exists()]
+    if not files:
+        raise SystemExit("no data/odds/matched_fixtures.csv yet: match OddsPapi fixtures to Kaggle series first")
+    return pd.concat([pd.read_csv(f) for f in files]).drop_duplicates("match_id").fixtureId
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "fixtures":
+    if sys.argv[1:2] == ["fetch"]:  # Pinnacle history for the first N matched fixtures (cached ones cost nothing)
+        ids = list(matched_ids())[:int(sys.argv[2]) if len(sys.argv) > 2 else None]
+        for i, fid in enumerate(ids):
+            history(fid)
+            if i % 25 == 0:
+                print(i, "/", len(ids), flush=True)
+    elif sys.argv[1:2] == ["fixtures"] and len(sys.argv) == 4:
         f = fixtures(sys.argv[2], sys.argv[3])
         print(len(f), "fixtures", sum(x.get("statusId") is not None for x in f), "with status")
-    elif sys.argv[1] == "books":  # other bookmakers for the fixtures already matched to Kaggle series
-        import pandas as pd
-        files = [ROOT / "data/odds/matched_fixtures.csv", ROOT / "data/odds/matched_extra_ok.csv"]
-        ids = pd.concat([pd.read_csv(f) for f in files if f.exists()]).drop_duplicates("match_id").fixtureId
+    elif sys.argv[1:2] == ["books"] and len(sys.argv) == 3:  # other bookmakers for the already matched fixtures
+        ids = matched_ids()
         for i, fid in enumerate(ids):
             history(fid, sys.argv[2])
             if i % 25 == 0:
                 print(i, "/", len(ids), flush=True)
+    else:
+        raise SystemExit(__doc__)
