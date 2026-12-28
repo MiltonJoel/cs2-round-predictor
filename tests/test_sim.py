@@ -61,3 +61,83 @@ def test_long_overtimes_end_with_legal_scores(model):
     out = sim.simulate(flat, "Nuke", 0.0, n=5000, seed=3)
     assert all(legal(s) for s in out["scorelines"])
     assert (out["loser_rounds"] >= 12).mean() > 0.05
+
+
+@pytest.mark.parametrize("n", [0, -1, 1.5, True])
+def test_invalid_batch_size(model, n):
+    with pytest.raises(ValueError, match="positive integer"):
+        sim.simulate(model, "Nuke", 0, n=n)
+
+
+def test_invalid_starting_side(model):
+    with pytest.raises(ValueError, match="boolean"):
+        sim.simulate(model, "Nuke", 0, a_ct_first="B")
+    with pytest.raises(ValueError, match="A or B"):
+        sim.cli("Alpha", "Bravo", "Nuke", "2026-01-01", ct="Z")
+
+
+def test_seventh_overtime_is_played(model, monkeypatch):
+    # CT always wins through 30-30. A starts the seventh OT on T and wins four straight.
+    probabilities = iter([1.] * 60 + [0., 0., 0., 1.])
+    monkeypatch.setattr(sim, "round_probability", lambda *args: next(probabilities))
+    out = sim.simulate(model, "Nuke", 0, n=1)
+    assert out["scorelines"] == {"34-30": 1.}
+    assert out["p_win"] == 1.
+
+
+def test_nonterminating_overtime_is_reported(model, monkeypatch):
+    monkeypatch.setattr(sim, "round_probability", lambda *args: 1.)
+    with pytest.raises(RuntimeError, match="Unresolved"):
+        sim.simulate(model, "Nuke", 0, n=1)
+
+
+def test_fast_predictions_match_fitted_estimators(model):
+    rng = np.random.default_rng(16)
+    x = rng.normal(size=(300, 4 + len(sim.MAPS)))
+    rm = LogisticRegression().fit(x, rng.integers(0, 2, size=len(x)))
+    ct, t = rng.uniform(0, 6000, (2, 50))
+    strength = rng.normal(size=len(ct))
+    for m in [*sim.MAPS, "Unknown"]:
+        for pistol, ot in [(True, False), (False, False), (False, True)]:
+            features = sim.x_round(ct, t, pistol, ot, m, strength)
+            actual = sim.round_probability(rm, ct, t, pistol, ot, m, strength)
+            np.testing.assert_allclose(actual, rm.predict_proba(features)[:, 1], atol=1e-14, rtol=0)
+
+    won = rng.random(len(ct)) < 0.5
+    losses = np.full(len(ct), 2)  # neutral loss bonus
+    res = ct + t
+    for side in ("ct", "t"):
+        expected = model["trans"][side].predict(np.column_stack([res - ct, ct * won, won]))
+        actual = sim.next_res(model, side, res, ct, won, losses)
+        np.testing.assert_allclose(actual, expected.clip(0, 22000), atol=1e-10, rtol=0)
+
+
+def test_cli_only_resolves_teams_and_maps_before_prediction(maps, monkeypatch):
+    maps.loc[maps.index[-1], ["team1", "map_name"]] = ["Latecomer", "FutureMap"]
+    monkeypatch.setattr(sim.O, "v2_history", lambda: maps)
+    monkeypatch.setattr(sim.P, "load_model", lambda *args: {})
+    cutoff = maps.datetime.iloc[-1]
+    with pytest.raises(SystemExit, match="Unknown team"):
+        sim.cli("Latecomer", "Bravo", "Nuke", cutoff)
+    with pytest.raises(SystemExit, match="Unknown map"):
+        sim.cli("Alpha", "Bravo", "FutureMap", cutoff)
+    with pytest.raises(SystemExit, match="different teams"):
+        sim.cli("Alpha", "ALPHA", "Nuke", cutoff)
+    with pytest.raises(SystemExit, match="training"):
+        sim.cli("Alpha", "Bravo", "nUkE", cutoff)
+
+
+def test_demo_strength_requires_a_unique_score_match(monkeypatch):
+    import pandas as pd
+
+    hist = pd.DataFrame(dict(team1=["A", "A"], team2=["B", "B"], map_name=["Nuke", "Nuke"],
+                             score1_game=[13, 13], score2_game=[7, 8]))
+    rounds = pd.DataFrame(dict(file="demo", ct_team="B", t_team="A", map="Nuke", winner=["A"]*13 + ["B"]*7))
+    monkeypatch.setattr(sim.O, "v2_history", lambda: hist)
+    monkeypatch.setattr(sim.O, "features", lambda d: d)
+    monkeypatch.setattr(sim.P, "load_model", lambda *args: {"logreg": None})
+    monkeypatch.setattr(sim.P, "sym_proba", lambda *args: [.8, .6])
+    assert sim.prematch_strength(rounds)["demo"] == pytest.approx(np.log(.2 / .8))
+    for scores in ([7, 7], [9, 8]):
+        hist["score2_game"] = scores
+        assert sim.prematch_strength(rounds) == {}

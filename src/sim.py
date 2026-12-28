@@ -14,11 +14,13 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.special import expit
 from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.model_selection import GroupKFold
 
 import oos_eval as O
 import prematch as P
+from sim_report import report
 
 ROUNDS = O.ROOT / "data/demos/rounds.csv"
 SIM = P.MODEL.with_name("sim.pkl")
@@ -31,7 +33,7 @@ def norm(name):
 
 # ---------- pre-match strength (frozen v1 weights on Kaggle + Liquipedia history) ----------
 def prematch_strength(rounds):
-    """{(file): logit P(first CT team wins map)} for demo maps found in the history; maps not found -> 0."""
+    """{(file): logit P(first CT team wins map)} for demo maps found in the history; ambiguous or missing maps are omitted."""
     hist = O.v2_history()
     X = O.features(hist)
     p = P.sym_proba(P.load_model(P.MODEL, "python3 src/prematch.py train")["logreg"], X.fillna(0))
@@ -45,10 +47,10 @@ def prematch_strength(rounds):
         score = {norm(x): (g.winner == x).sum() for x in (ct, t)}
         cands = idx.get((frozenset((norm(ct), norm(t))), m), [])
         exact = [c for c in cands if c[2] == score]
-        pick = (exact or cands or [None])[-1]
-        if pick is None:
+        # A later rematch can have the same teams and map. Never substitute its features.
+        if len(exact) != 1 or len(score) != 2:
             continue
-        i, first, _ = pick
+        i, first, _ = exact[0]
         q = p[i] if first == norm(ct) else 1 - p[i]
         out[f] = float(np.log(q / (1 - q)))
     return out
@@ -147,7 +149,9 @@ def buy(model, side, res):
 
 def next_res(model, side, res, eq, won, losses):
     lin = model["trans"][side]
-    base = lin.predict(np.column_stack([res - eq, eq * won, won]))
+    # Same three features as fit(), evaluated directly on the active batch.
+    cash, retained, victory = lin.coef_
+    base = lin.intercept_ + cash * (res - eq) + retained * eq * won + victory * won
     # the fit already contains the average loss bonus; add the deviation from it for long losing streaks
     bonus = np.where(won == 1, 0, (1400 + 500 * np.minimum(losses, 4)) - 2400)
     return np.clip(base + bonus, 0, 16000 + 6000)
@@ -162,58 +166,76 @@ def ot_a_ct(rnd, a_ct_first):
     return a_ct_first == (((block + 1) // 2) % 2 == 1)
 
 
+def round_probability(rm, eq_ct, eq_t, pistol, ot, m, str_ct):
+    """Binary logistic regression on x_round, without building a mostly constant matrix each round."""
+    equipment, opening, overtime, strength, *maps = rm.coef_[0]
+    bias = rm.intercept_[0] + opening * pistol + overtime * ot
+    if m in MAPS:
+        bias += maps[MAPS.index(m)]
+    return expit(bias + equipment * np.log((eq_ct + 200) / (eq_t + 200)) + strength * str_ct)
+
+
 def simulate(model, m, str_a, a_ct_first=True, n=10000, seed=0):
     """Team A vs B on map m. str_a = logit pre-match P(A wins map). Returns summary dict.
     Each simulated map draws its own strength (str_a + sigma*z): real teams' form varies map to map, and without
     this the simulator produces too many close scorelines."""
+    if not isinstance(n, (int, np.integer)) or isinstance(n, bool) or n <= 0:
+        raise ValueError("n must be a positive integer")
+    if not isinstance(a_ct_first, (bool, np.bool_)):
+        raise ValueError("a_ct_first must be a boolean")
     rng = np.random.default_rng(seed)
     str_a = str_a + model.get("sigma", 0.0) * rng.standard_normal(n)
     sa, sb = np.zeros(n, int), np.zeros(n, int)
-    res = {"a": np.full(n, 800.0), "b": np.full(n, 800.0)}
-    loss = {"a": np.ones(n), "b": np.ones(n)}
-    alive = np.ones(n, bool)
+    active = np.arange(n)
     win_by_round, half1 = {}, None
     rnd = 0
-    while alive.any() and rnd < 60:
+    while active.size:
+        if rnd >= 24 + 6 * 100:
+            raise RuntimeError("Unresolved maps after 100 overtimes")
         rnd += 1
+        count = active.size
+        pistol = rnd in (1, 13)
         if rnd <= 24:
             a_ct = a_ct_first == (rnd <= 12)
-            if rnd in (1, 13):
-                res = {"a": np.full(n, 800.0), "b": np.full(n, 800.0)}
-                loss = {"a": np.ones(n), "b": np.ones(n)}
+            if pistol:
+                res = {"a": np.full(count, 800.0), "b": np.full(count, 800.0)}
+                loss = {"a": np.ones(count), "b": np.ones(count)}
         else:
-            k = (rnd - 25) % 6
             a_ct = ot_a_ct(rnd, a_ct_first)
-            if k in (0, 3):
-                res = {"a": np.full(n, 12500.0), "b": np.full(n, 12500.0)}
-        pistol = int(rnd in (1, 13))
+            if (rnd - 25) % 3 == 0:
+                res = {"a": np.full(count, 12500.0), "b": np.full(count, 12500.0)}
         ct, t = ("a", "b") if a_ct else ("b", "a")
-        eq = {ct: np.full(n, 700.0) if pistol else buy(model, "ct", res[ct]),
-              t: np.full(n, 700.0) if pistol else buy(model, "t", res[t])}
-        str_ct = str_a if ct == "a" else -str_a
-        p_ct = model["round"].predict_proba(x_round(eq[ct], eq[t], pistol, int(rnd > 24), m, str_ct))[:, 1]
-        ct_won = rng.random(n) < p_ct
-        a_won = ct_won if ct == "a" else ~ct_won
-        win_by_round[rnd] = (a_won[alive].mean(), alive.mean())
-        sa += a_won & alive
-        sb += ~a_won & alive
-        for team, won in (("a", a_won), ("b", ~a_won)):
-            side = "ct" if team == ct else "t"
-            w = won.astype(int)
-            res[team] = next_res(model, side, res[team], eq[team], w, loss[team])
-            loss[team] = np.where(won, np.maximum(loss[team] - 1, 0), np.minimum(loss[team] + 1, 4))
+        eq = {ct: np.full(count, 700.0) if pistol else buy(model, "ct", res[ct]),
+              t: np.full(count, 700.0) if pistol else buy(model, "t", res[t])}
+        str_ct = str_a if a_ct else -str_a
+        p_ct = round_probability(model["round"], eq[ct], eq[t], pistol, rnd > 24, m, str_ct)
+        # Keep each map's original RNG stream even after finished maps leave the batch.
+        ct_won = rng.random(n)[active] < p_ct
+        a_won = ct_won if a_ct else ~ct_won
+        if rnd <= 24:
+            win_by_round[rnd] = a_won.mean()
+        sa[active] += a_won
+        sb[active] += ~a_won
         if rnd == 12:
             half1 = (sa.mean(), sb.mean())
-        if rnd <= 24:
-            alive &= (sa < 13) & (sb < 13)
-        else:  # overtime: first to 4 in each block of 6 (above 12)
-            base = 12 + 3 * ((rnd - 25) // 6)  # each 6-round OT block starts from 12-12, 15-15, ...
-            alive &= (sa - base < 4) & (sb - base < 4)
+        # First to 13 in regulation, then first to 4 from each tied MR3 starting score.
+        target = 13 if rnd <= 24 else 16 + 3 * ((rnd - 25) // 6)
+        keep = (sa[active] < target) & (sb[active] < target)
+        if not keep.any():
+            break
+        for team, won in (("a", a_won), ("b", ~a_won)):
+            side = "ct" if team == ct else "t"
+            res[team] = next_res(model, side, res[team], eq[team], won, loss[team])
+            loss[team] = np.where(won, np.maximum(loss[team] - 1, 0), np.minimum(loss[team] + 1, 4))
+        if not keep.all():
+            active, str_a = active[keep], str_a[keep]
+            for team in ("a", "b"):
+                res[team], loss[team] = res[team][keep], loss[team][keep]
     lines = pd.Series([f"{x}-{y}" for x, y in zip(sa, sb)]).value_counts(normalize=True)
     return {"p_win": float((sa > sb).mean()), "scorelines": lines.head(8).round(3).to_dict(),
             "half1_expected": tuple(round(x, 2) for x in half1),
-            "p_pistol1": win_by_round[1][0], "p_pistol13": win_by_round.get(13, (np.nan,))[0],
-            "p_round": {k: round(v[0], 3) for k, v in win_by_round.items() if k <= 24},
+            "p_pistol1": win_by_round[1], "p_pistol13": win_by_round[13],
+            "p_round": {k: round(v, 3) for k, v in win_by_round.items()},
             "loser_rounds": np.minimum(sa, sb)}
 
 
@@ -248,20 +270,8 @@ def evaluate(n=3000, out=None, folds=5, max_maps=None):
             sim_lr.append(s["loser_rounds"])
             g = r[r.file == row.file]
             real_lr.append(min((g.winner == row.ct).sum(), (g.winner != row.ct).sum()))
-    ll = lambda y, p: -np.mean(y * np.log(np.clip(p, 1e-6, 1)) + (1 - y) * np.log(np.clip(1 - p, 1e-6, 1)))
-    rng = np.random.default_rng(0)
-    lines = [f"{len(maps)} maps ({maps.known.sum()} with pre-match strength), {maps.series.nunique()} series, "
-             f"{min(folds, maps.series.nunique())}-fold by series, {n} sims per map"]
-    for name, d in (("all maps", maps), ("maps with strength", maps[maps.known])):
-        lines.append(f"\n{name} (n={len(d)}):")
-        for col in ("p_sim", "p_v1"):
-            lines.append(f"  {col:6s} log loss {ll(d.y, d[col]):.4f}  Brier {np.mean((d[col] - d.y) ** 2):.4f}  "
-                         f"acc {((d[col] > .5) == d.y).mean():.1%}")
-        diff = [ll(d.y.values[i], d.p_sim.values[i]) - ll(d.y.values[i], d.p_v1.values[i])
-                for i in [rng.integers(0, len(d), len(d)) for _ in range(2000)]]
-        lines.append(f"  sim minus v1 log loss: {ll(d.y, d.p_sim) - ll(d.y, d.p_v1):+.4f}, 95% bootstrap CI "
-                     f"[{np.percentile(diff, 2.5):+.4f}, {np.percentile(diff, 97.5):+.4f}]; coin flip 0.6931")
-    b = pd.cut(maps.p_sim, [0, .3, .4, .5, .6, .7, 1])
+    lines = [f"{min(folds, maps.series.nunique())}-fold by series, {n} sims per map", report(maps)]
+    b = pd.cut(maps.p_sim, [0, .3, .4, .5, .6, .7, 1], include_lowest=True)
     cal = maps.groupby(b, observed=True).agg(n=("y", "size"), pred=("p_sim", "mean"), actual=("y", "mean")).round(3)
     simd = pd.Series(np.concatenate(sim_lr)).value_counts(normalize=True).sort_index()
     reald = pd.Series(real_lr).value_counts(normalize=True).sort_index()
@@ -289,13 +299,25 @@ def evaluate(n=3000, out=None, folds=5, max_maps=None):
 
 def cli(team_a, team_b, m, date, ct="A", n=10000):
     """Pre-match strength from the frozen v1 model at `date`, then simulate (A starts CT unless --ct B)."""
+    if ct.upper() not in ("A", "B"):
+        raise ValueError("ct must be A or B")
     model = P.load_model(SIM, "python3 src/sim.py eval")
     hist, date = O.v2_history(), pd.Timestamp(date)
-    st, _ = P.build(hist, until=date)
+    hist = hist[hist.datetime < date]
     names = pd.concat([hist.team1, hist.team2])
     a, b = P.resolve(names, team_a), P.resolve(names, team_b)
+    if a == b:
+        raise SystemExit("Choose two different teams.")
+    maps = {str(name).casefold(): name for name in hist.map_name.dropna().unique()}
+    if m.strip().casefold() not in maps:
+        raise SystemExit(f"Unknown map {m!r} before {date.date()}. Available: {', '.join(sorted(maps))}")
+    m = maps[m.strip().casefold()]
+    frozen = P.load_model(P.MODEL, "python3 src/prematch.py train")
+    if date < pd.Timestamp(frozen.get("test_start", P.TEST_START)):
+        raise SystemExit("Prediction date overlaps model training or validation. Use a later date or an earlier model.")
+    st, _ = P.build(hist)
     X = pd.DataFrame([st.features(a, b, m, date)]).assign(tier=1, bestOf=3)[P.DIFF + P.CTX]
-    q = float(P.sym_proba(P.load_model(P.MODEL, "python3 src/prematch.py train")["logreg"], X.fillna(0))[0])
+    q = float(P.sym_proba(frozen["logreg"], X.fillna(0))[0])
     out = simulate(model, m, np.log(q / (1 - q)), ct.upper() == "A", n=n)
     out.pop("loser_rounds")
     return {"pre-match v1": round(q, 3), **out}
@@ -316,12 +338,14 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", nargs="+", help='eval | "Team A" "Team B" MAP DATE')
     ap.add_argument("--data-dir")
-    ap.add_argument("--sims", type=int, default=3000)
+    ap.add_argument("--sims", "--n", type=int, default=3000)
     ap.add_argument("--out", default=str(O.ROOT / "results"))
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--max-series", type=int, help="smoke test: only the first N series")
-    ap.add_argument("--ct", default="A")
+    ap.add_argument("--ct", type=str.upper, choices=("A", "B"), default="A")
     a = ap.parse_args()
+    if a.sims < 1:
+        ap.error("--sims must be positive")
     if a.data_dir:
         use_data_dir(a.data_dir)
     if a.cmd[0] == "eval":

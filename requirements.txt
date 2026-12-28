@@ -5,3 +5,4 @@ scikit-learn==1.7.2    # the saved models in models/ were pickled with this vers
 kagglehub>=0.3,<2      # update.py: Kaggle downloads
 beautifulsoup4>=4.12,<5  # hltv_import.py: pages saved by hand
 demoparser2>=0.38,<1   # demos.py: .dem parsing
+scipy>=1.10,<2  # stable logistic sigmoid for the Monte Carlo engine

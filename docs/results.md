@@ -3,6 +3,14 @@
 Full write-up of every model and check, oldest first. The short version is in the [README](../README.md); the original round-by-round design is in [plan.md](plan.md).
 Commands assume you run them from the repository root; scripts live in `src/`.
 
+## How to interpret the archived experiments
+
+The original v1 code chose a model from rounded test losses. The table below preserves those historical values. New training runs fit the base models through June 2025, fit Platt scaling in July–September, select by unrounded October–December validation loss, and report January 2026 onward separately. Rebuild legacy artifacts with `python src/prematch.py train`. A changed protocol needs fresh evaluation before claiming a predictive improvement.
+
+The archived simulator summaries resampled individual maps. Run `python src/sim_report.py` to recompute uncertainty with 2,000 paired bootstrap draws of entire series, weighting maps equally within each resampled dataset. On the 206 maps with pre-match strength, the 95% interval for simulator minus v1 log loss is [−0.0001, +0.0083]. Exact 50% predictions count as the T side for the historical accuracy metric. Prefer log loss when comparing those forecasts.
+
+This is a reanalysis of stored probabilities. The original demo matching could use a rematch when scores disagreed. New simulator fits require a unique team, map and score match and use neutral strength otherwise. Series folds measure performance on held-out series, not future dates.
+
 ## Data
 
 Kaggle [`ektarr/counter-strike-pro-matches`](https://www.kaggle.com/datasets/ektarr/counter-strike-pro-matches). Unzip it into `data/raw/` (that folder is gitignored).

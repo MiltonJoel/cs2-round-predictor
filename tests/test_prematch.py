@@ -115,3 +115,64 @@ def test_predict_without_a_trained_model(maps, tmp_path, monkeypatch):
     monkeypatch.setattr(P, "MODEL", tmp_path / "missing.pkl")
     with pytest.raises(SystemExit, match="prematch.py train"):
         P.predict("Alpha", "Bravo", "Mirage", "2030-01-01")
+
+
+def test_selection_uses_full_precision():
+    # Both losses display as 0.6931, but only the second improves on a fair coin.
+    y = np.array([0, 1])
+    candidates = {"elo only": np.array([.5, .5]), "logreg": np.array([.49999, .50001])}
+    assert P.select_model(y, candidates) == "logreg"
+    assert P.select_model(y, {"coin flip": np.array([.5, .5]), "gbm": np.array([.6, .4])}) == "gbm"
+
+
+def test_predict_uses_only_prior_shared_context(maps, monkeypatch):
+    cut = pd.Timestamp("2026-02-01")
+    maps.loc[len(maps) - 1, ["datetime", "team1", "team1_id", "team2", "team2_id", "tier"]] = [
+        cut, "Alpha", "Alpha", "Future", "Future", 3]
+    maps.loc[len(maps) - 2, "tier"] = 2
+    a = maps.iloc[-2].team1
+    b = next(t for t in maps.team1.unique() if t not in [a, maps.iloc[-2].team2, "Future"])
+    monkeypatch.setattr(P, "load", lambda: maps)
+    monkeypatch.setattr(P, "load_model", lambda *_: {"best": "gbm", "gbm": None})
+    inputs = []
+
+    def capture(model, X):
+        inputs.append(X)
+        return P.elo_p(X.map_elo.values)
+
+    monkeypatch.setattr(P, "sym_proba", capture)
+    first = P.predict(a, b, "  mIRage ", cut)
+    second = P.predict(b, a, "Mirage", cut)
+    assert first == pytest.approx(second)
+    assert [x.tier.item() for x in inputs] == [2, 2]
+    assert inputs[0].map_elo.item() != 0
+    with pytest.raises(SystemExit, match="Unknown team"):
+        P.predict("Future", a, "Mirage", cut)
+    with pytest.raises(SystemExit, match="different teams"):
+        P.predict(a, a.lower(), "Mirage", cut)
+    with pytest.raises(SystemExit, match="Unknown map"):
+        P.predict(a, b, "Miraeg", cut)
+    with pytest.raises(SystemExit, match="overlaps"):
+        P.predict(a, b, "Mirage", "2025-12-31")
+
+
+def test_training_selects_only_on_fourth_quarter(tmp_path, monkeypatch):
+    from threadpoolctl import threadpool_limits
+
+    data = synthetic_maps(n_matches=210)
+    monkeypatch.setattr(P, "load", lambda: data)
+    monkeypatch.setattr(P, "MODEL", tmp_path / "trained.pkl")
+    original = P.select_model
+    seen = []
+
+    def select(labels, candidates):
+        seen.append(labels)
+        return original(labels, candidates)
+
+    monkeypatch.setattr(P, "select_model", select)
+    with threadpool_limits(limits=1):
+        P.train()
+    expected = data.loc[(data.datetime >= "2025-10-01") & (data.datetime < "2026-01-01"), "y"]
+    assert len(seen) == 1
+    np.testing.assert_array_equal(seen[0], expected)
+    assert P.load_model(P.MODEL, "")["test_start"] == "2026-01-01"

@@ -17,7 +17,7 @@ from sklearn.preprocessing import StandardScaler
 
 RAW = Path(__file__).resolve().parent.parent / "data/raw"
 MODEL = Path(__file__).resolve().parent.parent / "models/prematch.pkl"
-VAL_START, TEST_START = "2025-07-01", "2026-01-01"
+VAL_START, SELECT_START, TEST_START = "2025-07-01", "2025-10-01", "2026-01-01"
 BURN_IN_END = "2024-01-15"  # ponytail: per-map rows start 2023-10-25; drop ~3 months from training while Elo settles
 K, K_MAP, FORM_N, PLAYER_N = 32, 32, 10, 20
 STATS = ["kills", "deaths", "adr", "kast"]
@@ -197,15 +197,25 @@ def reliability(y, p, bins=10):
                                                                         win_rate=("y", "mean"))
 
 
+def select_model(y, probabilities):
+    """Select on unrounded validation loss. The coin flip is a reporting baseline only."""
+    losses = {name: log_loss(y, p, labels=[0, 1])
+              for name, p in probabilities.items() if name != "coin flip"}
+    return min(losses, key=losses.get)
+
+
 def train():
     d = load()
     _, F = build(d)
     X = F.assign(tier=d.tier, bestOf=d.bestOf)[DIFF + CTX]
     y = d.y.values
     tr = (d.datetime >= BURN_IN_END) & (d.datetime < VAL_START)
-    va = (d.datetime >= VAL_START) & (d.datetime < TEST_START)
+    ca = (d.datetime >= VAL_START) & (d.datetime < SELECT_START)
+    va = (d.datetime >= SELECT_START) & (d.datetime < TEST_START)
     te = d.datetime >= TEST_START
-    print(f"maps: {len(d)}  train {tr.sum()}  val {va.sum()}  test {te.sum()}  "
+    if not all(mask.any() for mask in (tr, ca, va, te)):
+        raise ValueError("Expected data in each training, calibration, selection and test period")
+    print(f"maps: {len(d)}  train {tr.sum()}  calibration {ca.sum()}  val {va.sum()}  test {te.sum()}  "
           f"({d.datetime.min():%Y-%m-%d} .. {d.datetime.max():%Y-%m-%d})")
 
     Xs, ys = symmetrize(X[tr], y[tr])
@@ -220,12 +230,17 @@ def train():
         "logreg": lambda Z: sym_proba(logreg, Z.fillna(0)),
         "gbm": lambda Z: sym_proba(gbm, Z),
     }
-    # Platt-scale on validation: one slope on the logit, no intercept, so P(A)+P(B)=1 still holds.
+    # Platt-scale before selection: one slope on the logit, no intercept, so P(A)+P(B)=1 still holds.
     # (Isotonic overfit the 1.5k validation maps and raised test log loss.)
     cal = {}
+    validation = {name: f(X[va]) for name, f in preds.items()}
     for name in ("logreg", "gbm"):
-        lv = logit(preds[name](X[va]))
-        cal[name] = LogisticRegression(fit_intercept=False).fit(np.r_[lv, -lv][:, None], np.r_[y[va], 1 - y[va]])
+        lv = logit(preds[name](X[ca]))
+        cal[name] = LogisticRegression(fit_intercept=False).fit(np.r_[lv, -lv][:, None], np.r_[y[ca], 1 - y[ca]])
+        validation[name + " +platt"] = calibrate(cal[name], validation[name])
+    best = select_model(y[va], validation)
+    print(f"Selected on validation log loss: {best}")
+
     res, test_p = [], {}
     for name, f in preds.items():
         test_p[name] = f(X[te])
@@ -235,29 +250,41 @@ def train():
             res.append(report(name + " +platt", y[te], test_p[name + " +platt"]))
     res = pd.DataFrame(res).set_index("model").round(4)
     print("\nTest period", TEST_START, "onward:\n", res.to_string())
-    best = res.drop("coin flip").log_loss.idxmin()
     print(f"\nReliability ({best}, test):\n", reliability(y[te], test_p[best]).round(3).to_string())
     print("\nSlot check: mean P(team1) on test =", round(test_p[best].mean(), 3), " actual team1 rate =",
           round(y[te].mean(), 3))
 
     MODEL.parent.mkdir(exist_ok=True)
     with open(MODEL, "wb") as f:
-        pickle.dump({"logreg": logreg, "gbm": gbm, "cal": cal, "best": best}, f)
+        pickle.dump({"logreg": logreg, "gbm": gbm, "cal": cal, "best": best, "test_start": TEST_START}, f)
     return res
 
 
 def predict(team_a, team_b, map_name, date):
     """P(team_a wins map_name), using every map played before `date` and the teams' last known lineups."""
-    d, date = load(), pd.Timestamp(date)
-    st, _ = build(d, until=date)
-    names = pd.concat([d.team1, d.team2])
+    date = pd.Timestamp(date)
+    d = load()
+    history = d[d.datetime < date]
+    names = pd.concat([history.team1, history.team2])
     a, b = resolve(names, team_a), resolve(names, team_b)
+    if a == b:
+        raise SystemExit("Choose two different teams.")
+    maps = {str(m).casefold(): m for m in history.map_name.unique()}
+    key = map_name.strip().casefold()
+    if key not in maps:
+        raise SystemExit(f"Unknown map {map_name!r} before {date.date()}. Available: {', '.join(sorted(maps))}")
     m = load_model(MODEL, "python3 src/prematch.py train")
-    row = d[(d.team1_id == a) | (d.team2_id == a)].tail(1)
-    X = pd.DataFrame([st.features(a, b, map_name, date)]).assign(tier=row.tier.values[0] if len(row) else 1,
-                                                                bestOf=3)[DIFF + CTX]
+    if date < pd.Timestamp(m.get("test_start", TEST_START)):
+        raise SystemExit("Prediction date overlaps model training or validation. Use a later date or an earlier model.")
+    st, _ = build(history)
+    # The upcoming event tier is unknown. Use the latest known tier involving either team,
+    # so reversing the matchup keeps the event context unchanged.
+    involved = history.team1_id.isin([a, b]) | history.team2_id.isin([a, b])
+    tiers = history.loc[involved, "tier"].dropna()
+    X = pd.DataFrame([st.features(a, b, maps[key], date)]).assign(
+        tier=tiers.iloc[-1] if len(tiers) else 1, bestOf=3)[DIFF + CTX]
     name = m["best"].replace(" +platt", "")
-    if name == "elo only":  # a baseline can win the test table on a small data refresh; it has no fitted model
+    if name == "elo only":  # a baseline can win on validation on a small data refresh; it has no fitted model
         p = elo_p(X.elo.values)
     elif name == "elo+map elo":
         p = elo_p(X.elo.values + X.map_elo.values)
