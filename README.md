@@ -1,12 +1,32 @@
-# CounterPredictor
+# CounterPredictor · CS2 match forecasting
+
+[![CI](https://github.com/MiltonJoel/cs2-round-predictor/actions/workflows/ci.yml/badge.svg)](https://github.com/MiltonJoel/cs2-round-predictor/actions/workflows/ci.yml)
 
 Pre-match win probabilities for professional Counter-Strike 2, built from past results, player stats and demo telemetry.
 
-Given two teams, a map and a date, the model replays every earlier map in order, builds each team's state at that moment (Elo, per-map Elo, recent form, lineup stats, roster changes, head-to-head) and returns P(team A wins). A round-level simulator built from parsed demos adds scorelines, pistol-round odds and per-round odds on top.
+The pre-match model estimates the chance of winning a map. The Monte Carlo engine simulates individual rounds, purchases, side changes and overtime to estimate scorelines and pistol-round odds.
 
-## Results
+[Run a prediction](#usage) · [Inspect the experiments](docs/results.md) · [Benchmark the simulator](#simulator-performance)
 
-All numbers are on matches the models never saw during training. Full tables and method notes are in [docs/results.md](docs/results.md).
+## Reproduce a result in one minute
+
+From the repository root, score the [saved predictions](results/sim_cloud_229_2026-10-07/per_map.csv) with Python 3.11 or 3.12. This path needs only NumPy and pandas.
+
+```bash
+python -m pip install "numpy>=1.26,<3" "pandas>=2.2,<4"
+python src/sim_report.py
+```
+
+| Map winner on 229 maps from 102 series | Log loss ↓ | Brier score ↓ |
+|---|---:|---:|
+| Pre-match v1 | **0.6896** | **0.2470** |
+| Round simulator | 0.6926 | 0.2480 |
+
+The simulator adds scoreline estimates. Its map-winner log loss was 0.0031 higher than v1, with a paired 95% interval of **−0.0004 to +0.0077**. This sample does not establish a winner. The report resamples whole series so that maps played together stay together. Pass another run's `per_map.csv` as the first argument to compare it.
+
+## Historical results
+
+These separate experiments use different samples and targets. The original v1 training script used the first test period for model selection. The later frozen-model check is more informative about generalization. See [methods and limitations](docs/results.md).
 
 | Check | Sample | Result |
 |---|---|---|
@@ -16,7 +36,16 @@ All numbers are on matches the models never saw during training. Full tables and
 | Series winner vs Polymarket | 509 series | Polymarket 0.589, model 0.625 |
 | Round model from demos | 229 maps | 64% round accuracy, log loss 0.598 |
 
-The honest summary: the model is well calibrated and clearly beats Elo, but the pre-match market price is still the better single number. Adding the model to the market price does not improve it.
+## Simulator performance
+
+A batch of **10,000 synthetic maps took 23.94 ms**, down from 73.17 ms on the same machine (3.06× speedup). The engine evaluates the fitted coefficients directly and removes finished maps from the active batch. All 33 seeded comparisons matched the previous outputs exactly. Ties after 60 rounds now continue into overtime instead of being scored as losses.
+
+To repeat the benchmark after installing the development dependencies, run the following on Linux or macOS. The script loads the trusted baseline from this repository and reports median times over 11 runs per batch size. Timings depend on hardware.
+
+```bash
+git show d5394cf:src/sim.py > /tmp/baseline.py
+OPENBLAS_NUM_THREADS=1 python benchmarks/simulator.py /tmp/baseline.py
+```
 
 ## Project layout
 
@@ -80,7 +109,7 @@ Liquipedia and Polymarket need no key. `liquipedia.py` follows the Liquipedia AP
 
 ## Usage
 
-Train v1 once, then predict:
+Train v1 before predicting. Retrain older pickles to use the revised selection protocol. The default split supports predictions from 2026-01-01 onward.
 
 ```
 python3 src/prematch.py train                                                  # v1 -> models/prematch.pkl (~2 min)
@@ -96,7 +125,7 @@ python3 src/import_demos.py --downloads ~/Downloads                            #
 
 Team names must be written as they appear in the data (case does not matter). An unknown name stops with the closest matches, for example `Did you mean: 'Team Vitality'?`. Predicting with a model that hasn't been trained yet stops with the command that trains it.
 
-Add `--update` to an `oos_eval.py`, `v3.py` or `v4.py` command to download fresh Kaggle and Liquipedia data first. Every v2 prediction is appended to `data/predictions.csv` before the match is played, so the forward track record can't be edited after the fact.
+Add `--update` to an `oos_eval.py`, `v3.py` or `v4.py` command to download fresh Kaggle and Liquipedia data first. The v2 command appends predictions to a local, editable `data/predictions.csv` log.
 
 ## Tests and lint
 
